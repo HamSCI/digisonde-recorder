@@ -88,3 +88,17 @@ def test_labels_survive_late_gps_stamps_on_the_polls(capture):
 def test_decode_takes_an_onset_override(capture):
     ion = decode(capture(echoes={1: 300}), onset_s=0.01)
     assert ion.program.onset_s == 0.01
+
+
+def test_channels_agree_when_one_channels_status_stamps_run_late(capture):
+    # N8UR 12-11: channel 1's GPS stamps ran a constant 0.48 ms later than
+    # channel 0's, so per-channel pair labels put its echoes 48 gates late.
+    # Both channels share radiod's input-sample counter; labels go through it.
+    ion = decode(capture(echoes={0: 300, 1: 300, 2: 300, 3: 300}, ch1_late_ms=0.48))
+    assert [int(np.nanargmax(ion.snr[0, k])) for k in range(4)] == [300, 300, 300, 300]
+
+
+def test_a_channel_whose_counter_pairs_never_agree_is_refused(capture):
+    ion = decode(capture(echoes={0: 300, 1: 300}, bad_counter=1))
+    assert ion.missing == {1: "no map", 3: "no map"}
+    assert int(np.nanargmax(ion.snr[0, 0])) == 300

@@ -1,10 +1,13 @@
 """Cut a captured sounding into its frequency steps and decode it.
 
 Each step k of sounding t0 starts at UTC program.step_start_ns(t0, k) and plays
-on channel k % 2.  The cut places that instant on the channel's RTP timeline
-through the least-late of all the channel's status pairs (radiod's GPS/RTP
-pair, converted as chirp_recorder.core.timing._radiod_utc_ns does), then takes
-one dwell of samples.  A step is refused, never decoded from the wrong samples, when its
+on channel k % 2.  The cut places that instant on radiod's input-sample index,
+which both channels share, and from there on the channel's RTP timeline
+through its CounterMap (INPUT_SAMPLES/RTP_TIMESNAP, both on radiod's block
+grid); then it takes one dwell of samples.  One tie names UTC for the index:
+the least-late GPS_TIME - INPUT_SAMPLES/f_in over both channels' polls.  Per-
+channel GPS/RTP pairs would not do: N8UR 12-11 stamped channel 1 a constant
+0.48 ms later than channel 0 (B4 0.22 ms), splitting every trace in two.  A step is refused, never decoded from the wrong samples, when its
 retune went out less than settle_s before it began, when no status poll
 confirms the channel reached the step's frequency before its next retune, when
 the channel's next retune went out before the step's window ended, when a lost
@@ -22,6 +25,7 @@ from typing import Iterator, Optional
 
 import h5py
 import numpy as np
+from hamsci_dsp.counter_map import CounterMap, CounterPoll
 from hamsci_dsp.digisonde import Ionogram, Program, assemble
 from hamsci_dsp.digisonde.decoder import SAMPLE_RATE
 from ka9q.rtp_recorder import GPS_LEAP_SECONDS, GPS_UTC_OFFSET
@@ -61,28 +65,38 @@ class _ChannelTimeline:
         self.rtp0 = int(rtp[0]) if len(pk) else 0
         polls = h["polls"][:]
         self.polls = polls[polls["channel"] == c]
+        self.counter = CounterMap.from_polls([
+            CounterPoll(int(q["rtp_timesnap"]), int(q["input_samples"]),
+                        int(q["filter_blocksize"]), int(q["input_samprate"]),
+                        int(q["output_samprate"]), int(q["gps_time_ns"]))
+            for q in self.polls])
 
-    def least_late_ns(self, rate: int) -> int:
-        """UTC ns at unwrapped RTP 0, from the least-late status pair.
-
-        radiod stamps a status's GPS time after it takes RTP_TIMESNAP, never
-        before, by a varying amount (B4, 12-11: median 4.5 ms, up to 47 ms), so
-        one pair can mislabel a step by milliseconds.  As CounterMap does, the
-        earliest UTC-per-RTP across the run's polls is taken as the truth; the
-        channel's rate is locked to the GPSDO, so one constant holds a run."""
-        if getattr(self, "_ll", None) is None:
-            u = np.array([self.unwrap(int(r)) for r in self.polls["rtp_timesnap"]], np.int64)
-            utc = self.polls["gps_time_ns"].astype(np.int64) + GPS_TO_UTC_NS
-            self._ll = int(np.min(utc - np.round(u * 1e9 / rate).astype(np.int64)))
-        return self._ll
+    def tie_candidates(self) -> list[int]:
+        """UTC ns at input index 0 implied by each poll that agrees with the
+        channel's CounterMap; the least-late of these, over both channels, ties
+        the index to UTC (radiod stamps GPS_TIME late, never early)."""
+        m = self.counter
+        if m is None:
+            return []
+        out = []
+        for q in self.polls:
+            d = _s32(int(q["rtp_timesnap"]) - m.rtp_ref)
+            if int(q["input_samples"]) - (d // m.olen) * m.ilen != m.input_ref:
+                continue
+            out.append(int(q["gps_time_ns"]) + GPS_TO_UTC_NS
+                       - int(q["input_samples"]) * 10**9 // m.input_samprate)
+        return out
 
     def unwrap(self, rtp: int) -> int:
         return int(self.u[0]) + _s32(rtp - self.rtp0)
 
-    def cut(self, start_ns: int, count: int, rate: int) -> tuple[Optional[np.ndarray], str]:
-        if len(self.polls) == 0 or len(self.u) == 0:
+    def cut(self, start_ns: int, count: int, rate: int,
+            tie_ns: Optional[int]) -> tuple[Optional[np.ndarray], str]:
+        m = self.counter
+        if m is None or tie_ns is None or len(self.u) == 0:
             return None, "no map"
-        target = round((start_ns - self.least_late_ns(rate)) * rate / 1e9)
+        index = (start_ns - tie_ns) * m.input_samprate / 1e9
+        target = self.unwrap(m.rtp_ref) + round((index - m.input_ref) * m.olen / m.ilen)
         last = target + count - 1
         i = int(np.searchsorted(self.u, target, side="right")) - 1
         j = int(np.searchsorted(self.u, last, side="right")) - 1
@@ -115,6 +129,8 @@ def cut_steps(path: Path, sounding: int = 0, settle_s: float = 0.03,
             raise ValueError(f"capture rate {rate}; the decoder needs {SAMPLE_RATE}")
         t0 = int(h.attrs["t0_ns"][sounding])
         lines = [_ChannelTimeline(h, 0), _ChannelTimeline(h, 1)]
+        ties = [t for line in lines for t in line.tie_candidates()]
+        tie_ns = min(ties) if ties else None
         alltunes = h["tunes"][:]
         tunes = alltunes[alltunes["sounding"] == sounding]
         polls = h["polls"][:]
@@ -147,7 +163,7 @@ def cut_steps(path: Path, sounding: int = 0, settle_s: float = 0.03,
             if next_sent is not None and next_sent < end:
                 yield k, None, "retuned during step"
                 continue
-            iq, reason = lines[k % 2].cut(start, count, rate)
+            iq, reason = lines[k % 2].cut(start, count, rate, tie_ns)
             yield k, iq, reason
 
 
