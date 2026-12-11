@@ -65,3 +65,15 @@ def test_multiplexed_capture_decodes(tmp_path):
     ion = decode(make_capture(tmp_path / "m.h5", p=MUX, echoes={1: 250, 2: 610}))
     assert ion.missing == {} and ion.snr.shape == (2, 4, 1000)
     assert int(np.nanargmax(ion.snr[0, 1])) == 250 and int(np.nanargmax(ion.snr[0, 2])) == 610
+
+
+def test_a_confirmation_that_lands_after_the_step_began_still_counts(capture):
+    # B4: poll_status answers a median 257 ms after the tune, after the step began;
+    # the fixture's next tune on the channel comes 0.32 s after this one
+    ion = decode(capture(echoes={2: 300}, confirm_ns=150_000_000))
+    assert ion.missing == {}
+
+
+def test_a_confirmation_after_the_channels_next_retune_does_not_count(capture):
+    ion = decode(capture(echoes={2: 300}, confirm_ns=400_000_000))
+    assert set(ion.missing.values()) == {"unconfirmed retune"}

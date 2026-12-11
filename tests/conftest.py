@@ -37,7 +37,8 @@ def synth_step(p, gate):
     return x
 
 
-def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), unconfirmed=(), seed=0):
+def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), unconfirmed=(), seed=0,
+                 confirm_ns=5_000_000):
     """A capture file as capture.run writes it.  Each channel streams from
     T0 - 1 s for the sweep plus 2 s; sample i carries RTP rtp0 + i.  echoes:
     {step: gate}; gaps: [(channel, start_index, length)] zero-filled and
@@ -79,9 +80,9 @@ def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), unconfirm
             sent = p.step_start_ns(T0, k) if k in late else due + 10**6
             tunes.append((k % 2, p.frequency_hz(k), k, 0, due, sent))
             if k not in unconfirmed:
-                j = round((sent + 5_000_000 - start) * RATE / 1e9)
-                polls.append((k % 2, sent + 5_000_000, (rtp0 + j) & 0xFFFFFFFF, j * 1296, 2592,
-                              129_600_000, RATE, sent + 5_000_000 - GPS_TO_UTC_NS,
+                j = round((sent + confirm_ns - start) * RATE / 1e9)
+                polls.append((k % 2, sent + confirm_ns, (rtp0 + j) & 0xFFFFFFFF, j * 1296, 2592,
+                              129_600_000, RATE, sent + confirm_ns - GPS_TO_UTC_NS,
                               p.frequency_hz(k), k, 0))
         end = p.step_start_ns(T0, p.frequency_count)
         tunes += [(c, p.freq_start_hz - (50_000, 75_000)[c], -1, 0, end + 10**8, end + 10**8 + 10**6)

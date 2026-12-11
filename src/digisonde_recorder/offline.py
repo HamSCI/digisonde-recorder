@@ -6,7 +6,7 @@ through the status poll nearest in time (radiod's GPS/RTP pair: the same
 arithmetic as chirp_recorder.core.timing._radiod_utc_ns), then takes one dwell
 of samples.  A step is refused, never decoded from the wrong samples, when its
 retune went out less than settle_s before it began, when no status poll
-confirms the channel reached the step's frequency before the step began, when
+confirms the channel reached the step's frequency before its next retune, when
 the channel's next retune went out before the step's window ended, when a lost
 packet, an RTP jump or a new stream epoch falls inside it, or when no poll can
 place it.
@@ -119,14 +119,20 @@ def cut_steps(path: Path, sounding: int = 0, settle_s: float = 0.03,
                 yield k, None, "late retune"
                 continue
             c = k % 2
+            later = alltunes[(alltunes["channel"] == c) & (alltunes["sent_host_ns"] > sent)]
+            next_sent = int(later["sent_host_ns"].min()) if len(later) else None
+            # radiod applies commands in order: a status showing f_k before the
+            # channel's next command proves the tune landed.  It may answer after
+            # the step began (B4: median 257 ms); the retune itself takes <= 19 ms.
             ok = polls[(polls["channel"] == c) & (polls["step"] == k)
-                       & (polls["sounding"] == sounding) & (polls["host_ns"] <= start)]
+                       & (polls["sounding"] == sounding)]
+            if next_sent is not None:
+                ok = ok[ok["host_ns"] < next_sent]
             if not np.any(np.abs(ok["frequency"] - p.frequency_hz(k)) < 1.0):
                 yield k, None, "unconfirmed retune"
                 continue
-            later = alltunes[(alltunes["channel"] == c) & (alltunes["sent_host_ns"] > sent)]
             end = start + round(count * 1e9 / rate)
-            if len(later) and int(later["sent_host_ns"].min()) < end:
+            if next_sent is not None and next_sent < end:
                 yield k, None, "retuned during step"
                 continue
             iq, reason = lines[k % 2].cut(start, count, rate)
