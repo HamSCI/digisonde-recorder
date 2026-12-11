@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import shutil
 import threading
 import time
@@ -40,9 +41,14 @@ POLL_FIELDS = ("rtp_timesnap", "input_samples", "filter_blocksize", "input_sampr
                "output_samprate", "gps_time_ns")
 
 
-def estimate_bytes(p: Program, soundings: int, margin_s: float, rate: int = 100_000) -> int:
+def estimate_bytes(p: Program, soundings: int, margin_s: float, rate: int = 100_000,
+                   open_s: float = 5.0) -> int:
+    """Bytes the capture writes: both channels from opening (open_s + margin_s
+    before the first sounding) to margin_s after the last sweep, the waits
+    between soundings included."""
     sweep = p.frequency_count * p.dwell_s
-    return round(2 * 8 * rate * (sweep + 2 * margin_s) * soundings) + 10**6
+    span = open_s + 2 * margin_s + (soundings - 1) * p.interval_s + sweep
+    return round(2 * 8 * rate * span) + 10**6
 
 
 def next_start(p: Program, now_ns: int, margin_s: float, open_s: float = 5.0) -> int:
@@ -86,6 +92,7 @@ class _Channel:
         self.index = index
         self.lock = threading.Lock()
         self.pending: list[tuple[int, int, int, int, np.ndarray]] = []
+        self.received = 0
         self.samples = h.create_dataset(f"ch{index}/samples", shape=(0,), maxshape=(None,),
                                         dtype=np.complex64, chunks=(1 << 16,))
         self.packets = _Table(h, f"ch{index}/packets", np.dtype(
@@ -99,6 +106,7 @@ class _Channel:
         gaps = len(getattr(quality, "batch_gaps", None) or [])
         epoch = 1 if getattr(quality, "epoch_start", False) is True else 0
         with self.lock:
+            self.received += len(arr)
             self.pending.append((-1 if rtp is None else int(rtp) & 0xFFFFFFFF,
                                  time.time_ns(), gaps, epoch, arr))
 
@@ -118,19 +126,28 @@ class _Channel:
         self.packets.append(rows)
 
 
+PERIODIC = -2               # polls.step for a periodic poll; >= 0 confirms that step's retune
+
+
 def run(status: str, p: Program, out_path: Path, *, soundings: int = 1, margin_s: float = 2.0,
         rate: int = 100_000, control=None, stream_factory: Optional[Callable] = None,
         clock_ns: Callable[[], int] = time.time_ns,
         free_bytes: Optional[Callable[[Path], int]] = None, open_s: float = 5.0,
         anchor_path: Path = ANCHOR_PATH, poll_period_s: float = 1.0,
-        flush_period_s: float = 1.0) -> Path:
-    """Capture `soundings` consecutive soundings of p into out_path; return it."""
+        flush_period_s: float = 1.0, stall_s: float = 3.0,
+        fixed_hz: Optional[tuple[float, float]] = None) -> Path:
+    """Capture `soundings` consecutive soundings of p into out_path; return it.
+
+    fixed_hz: keep the two channels on these frequencies throughout (no
+    retuning), to find a program's onset from when its pulses pass by."""
     p.validate()
     if not 1 <= soundings <= 3:
         raise ValueError("capture 1 to 3 soundings")
+    if fixed_hz is not None and (len(fixed_hz) != 2 or fixed_hz[0] == fixed_hz[1]):
+        raise ValueError("fixed_hz takes two different frequencies")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    need = estimate_bytes(p, soundings, margin_s, rate)
+    need = estimate_bytes(p, soundings, margin_s, rate, open_s)
     free = (free_bytes or (lambda d: shutil.disk_usage(d).free))(out_path.parent)
     if free < 2 * need:
         raise RuntimeError(f"{free} bytes free under {out_path.parent}; the capture needs "
@@ -138,64 +155,85 @@ def run(status: str, p: Program, out_path: Path, *, soundings: int = 1, margin_s
     t0s = [next_start(p, clock_ns(), margin_s, open_s)]
     t0s += [t0s[0] + round(i * p.interval_s * 1e9) for i in range(1, soundings)]
     end_ns = p.step_start_ns(t0s[-1], p.frequency_count) + round(margin_s * 1e9)
+    open_ns = t0s[0] - round((margin_s + open_s) * 1e9)
+    while (wait := open_ns - clock_ns()) > 0:
+        time.sleep(min(wait / 1e9, 1.0))
 
     if control is None:
         from ka9q.control import RadiodControl
         control = RadiodControl(status, client_id=CLIENT_ID)
+        logging.getLogger("ka9q.control").setLevel(logging.WARNING)
     if stream_factory is None:
         from ka9q.stream import RadiodStream
         stream_factory = lambda info, cb: RadiodStream(channel=info, on_samples=cb)  # noqa: E731
+    homes = fixed_hz or (park_hz(p, 0), park_hz(p, 1))
 
     with h5py.File(out_path, "w") as h:
         h.attrs.update(program=json.dumps(asdict(p)), t0_ns=np.array(t0s, dtype=np.int64),
                        rate=rate, margin_s=margin_s, edge_hz=EDGE_HZ, tool=f"digisonde-recorder "
                        f"{__version__}", status=status)
+        if fixed_hz is not None:
+            h.attrs["fixed_hz"] = np.array(fixed_hz, dtype=np.float64)
         chans = [_Channel(h, 0), _Channel(h, 1)]
         polls = _Table(h, "polls", np.dtype([("channel", "u1"), ("host_ns", "i8")] +
-                                            [(f, "i8") for f in POLL_FIELDS]))
+                                            [(f, "i8") for f in POLL_FIELDS] +
+                                            [("frequency", "f8"), ("step", "i4"),
+                                             ("sounding", "u1")]))
         tune_rows = _Table(h, "tunes", np.dtype([("channel", "u1"), ("freq_hz", "f8"),
                                                  ("step", "i4"), ("sounding", "u1"),
                                                  ("due_ns", "i8"), ("sent_host_ns", "i8")]))
         anchors = _Table(h, "anchors", np.dtype([("host_ns", "i8"),
                                                  ("text", h5py.string_dtype())]))
-        half = EDGE_HZ
-        streams = []
-        for ch in chans:
-            info = control.ensure_channel(frequency_hz=park_hz(p, ch.index), preset="iq",
-                                          sample_rate=rate, encoding=F32, agc_enable=0,
-                                          gain=0.0, low_edge=-half, high_edge=half,
-                                          lifetime=LIFETIME_FRAMES)
-            ch.ssrc = info.ssrc
-            s = stream_factory(info, ch.on_samples)
-            s.start()
-            streams.append(s)
-        if chans[0].ssrc == chans[1].ssrc:
-            raise RuntimeError("both channels came back with one SSRC")
+        streams: list = []
         stop = threading.Event()
+        confirms: "queue.Queue[tuple[int, int, int]]" = queue.Queue()
         poll_rows: list[tuple] = []
         anchor_rows: list[tuple] = []
         rows_lock = threading.Lock()
+        th: Optional[threading.Thread] = None
+
+        def poll_one(ch: _Channel, step: int, sounding: int) -> None:
+            try:
+                reply = control.poll_status(ch.ssrc, 2.0)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("status poll of channel %d failed: %s", ch.index, exc)
+                return
+            cp = poll_from_reply(reply, rate)
+            if cp is None:
+                return
+            freq = getattr(reply, "frequency", None)
+            with rows_lock:
+                poll_rows.append((ch.index, clock_ns()) +
+                                 tuple(getattr(cp, f) for f in POLL_FIELDS) +
+                                 (float("nan") if freq is None else float(freq), step,
+                                  sounding))
 
         def poller() -> None:
+            # the only thread that polls: a retune's confirmation goes first
+            next_periodic = clock_ns()
             while not stop.is_set():
+                timeout = max(0.0, (next_periodic - clock_ns()) / 1e9)
+                try:
+                    c, step, sounding = confirms.get(timeout=min(timeout, 0.05))
+                    poll_one(chans[c], step, sounding)
+                    continue
+                except queue.Empty:
+                    pass
+                if clock_ns() < next_periodic:
+                    continue
+                next_periodic = clock_ns() + round(poll_period_s * 1e9)
                 for ch in chans:
+                    poll_one(ch, PERIODIC, 255)
                     try:
-                        cp = poll_from_reply(control.poll_status(ch.ssrc, 2.0), rate)
-                        control.set_channel_lifetime(ch.ssrc, LIFETIME_FRAMES)
+                        control.set_channel_lifetime(ch.ssrc, LIFETIME_FRAMES, encoding=F32)
                     except Exception as exc:  # noqa: BLE001
-                        log.warning("status poll of channel %d failed: %s", ch.index, exc)
-                        continue
-                    if cp is not None:
-                        with rows_lock:
-                            poll_rows.append((ch.index, clock_ns()) +
-                                             tuple(getattr(cp, f) for f in POLL_FIELDS))
+                        log.warning("lifetime refresh of channel %d failed: %s", ch.index, exc)
                 try:
                     text = anchor_path.read_text()
                 except OSError:
                     text = ""
                 with rows_lock:
                     anchor_rows.append((clock_ns(), text))
-                stop.wait(poll_period_s)
 
         def flush() -> None:
             for ch in chans:
@@ -207,29 +245,57 @@ def run(status: str, p: Program, out_path: Path, *, soundings: int = 1, margin_s
             polls.append(pr)
             anchors.append(ar)
 
-        th = threading.Thread(target=poller, name="digisonde-poll", daemon=True)
-        th.start()
         last_flush = clock_ns()
-        try:
-            for i, t0 in enumerate(t0s):
-                for t in tune_plan(p, t0, lead_s=min(0.1, p.dwell_s / 4)):
-                    while (wait := t.at_ns - clock_ns()) > 0:
-                        if clock_ns() - last_flush > flush_period_s * 1e9 and wait > 50e6:
-                            flush()
-                            last_flush = clock_ns()
-                            continue
-                        time.sleep(min(wait / 1e9, 0.05))
-                    control.set_frequency(chans[t.channel].ssrc, t.freq_hz)
-                    tune_rows.append([(t.channel, t.freq_hz, t.step, i, t.at_ns, clock_ns())])
-            while (wait := end_ns - clock_ns()) > 0:
-                time.sleep(min(wait / 1e9, 0.2))
-                if clock_ns() - last_flush > flush_period_s * 1e9:
+
+        def wait_until(t_ns: int) -> None:
+            nonlocal last_flush
+            while (wait := t_ns - clock_ns()) > 0:
+                if clock_ns() - last_flush > flush_period_s * 1e9 and wait > 50e6:
                     flush()
                     last_flush = clock_ns()
+                    continue
+                time.sleep(min(wait / 1e9, 0.05))
+
+        try:
+            for ch in chans:
+                info = control.ensure_channel(frequency_hz=homes[ch.index], preset="iq",
+                                              sample_rate=rate, encoding=F32, agc_enable=0,
+                                              gain=0.0, low_edge=-EDGE_HZ, high_edge=EDGE_HZ,
+                                              lifetime=LIFETIME_FRAMES)
+                ch.ssrc = info.ssrc
+                s = stream_factory(info, ch.on_samples)
+                s.start()
+                streams.append(s)
+            if chans[0].ssrc == chans[1].ssrc:
+                raise RuntimeError("both channels came back with one SSRC")
+            th = threading.Thread(target=poller, name="digisonde-poll", daemon=True)
+            th.start()
+            wait_until(clock_ns() + round(stall_s * 1e9))
+            dead = [ch.index for ch in chans if ch.received == 0]
+            if dead:
+                raise RuntimeError(f"no samples on channel(s) {dead} after {stall_s} s: "
+                                   "the stream does not reach this process")
+            for i, t0 in enumerate(t0s):
+                if fixed_hz is not None:
+                    break
+                for t in tune_plan(p, t0):
+                    wait_until(t.at_ns)
+                    control.set_frequency(chans[t.channel].ssrc, t.freq_hz)
+                    sent = clock_ns()
+                    confirms.put((t.channel, t.step, i))
+                    tune_rows.append([(t.channel, t.freq_hz, t.step, i, t.at_ns, sent)])
+            wait_until(end_ns)
         finally:
             stop.set()
-            th.join(timeout=5)
+            if th is not None:
+                th.join(timeout=5)
             for s in streams:
                 s.stop()
+            for ch in chans:
+                if ch.ssrc is not None:
+                    try:
+                        control.remove_channel(ch.ssrc)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("removing channel %d failed: %s", ch.index, exc)
             flush()
     return out_path

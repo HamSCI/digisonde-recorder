@@ -14,20 +14,40 @@ GPS_TO_UTC_NS = 10**9 * (315964800 - 18)
 RATE = 100_000
 SMALL = Program(name="small", interval_s=60, start_offset_s=0, onset_s=0, freq_start_hz=2.0e6,
                 freq_stop_hz=2.1e6, freq_step_hz=25e3, n_ipp=16, ipp_us=10000)  # 4 x 0.16 s
+MUX = Program(name="mux", interval_s=60, start_offset_s=0, onset_s=0, freq_start_hz=2.0e6,
+              freq_stop_hz=2.1e6, freq_step_hz=25e3, n_ipp=16, ipp_us=20000,
+              physical_ipp_us=10000, multiplex_block_pulses=4, fine_step_hz=5000)  # 4 x 0.32 s
 T0 = 1_796_860_800 * 10**9
 
 
-def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), seed=0):
+def synth_step(p, gate):
+    """One dwell at 100 kS/s carrying the program's first fine frequency, with
+    an echo at `gate`: logical pulse l sits in physical slot
+    multiplex_pulse_index(l, block, fine)."""
+    from hamsci_dsp.digisonde import multiplex_pulse_index
+    phys = (p.physical_ipp_us or p.ipp_us) // 10
+    nd = p.n_ipp * p.ipp_us // 10
+    if not p.multiplex_block_pulses:
+        return np.roll(template(nd, RATE, p.ipp_us, 3), gate)
+    wave = template(p.n_ipp * phys, RATE, phys, 3)
+    x = np.zeros(nd, np.complex64)
+    for l in range(p.n_ipp):
+        slot = multiplex_pulse_index(l, p.multiplex_block_pulses, p.fine_count)
+        x[slot * phys + gate:(slot + 1) * phys] = wave[l * phys:(l + 1) * phys - gate]
+    return x
+
+
+def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), unconfirmed=(), seed=0):
     """A capture file as capture.run writes it.  Each channel streams from
     T0 - 1 s for the sweep plus 2 s; sample i carries RTP rtp0 + i.  echoes:
     {step: gate}; gaps: [(channel, start_index, length)] zero-filled and
-    reported; late: steps whose retune went out at the step's start."""
+    reported; late: steps whose retune went out at the step's start;
+    unconfirmed: steps no poll confirms."""
     echoes = echoes or {}
     rng = np.random.default_rng(seed)
     start = T0 - 10**9
     n = round((p.frequency_count * p.dwell_s + 2) * RATE)
     nd = round(p.n_ipp * p.ipp_us * 1e-6 * RATE)
-    code = template(nd, RATE, p.ipp_us, 3)
     with h5py.File(path, "w") as h:
         h.attrs.update(program=json.dumps(asdict(p)), t0_ns=np.array([T0], dtype=np.int64),
                        rate=RATE, margin_s=1.0, edge_hz=15000, tool="test", status="x")
@@ -37,7 +57,7 @@ def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), seed=0):
             for k, g in echoes.items():
                 if k % 2 == c:
                     i0 = round((p.step_start_ns(T0, k) - start) * RATE / 1e9)
-                    x[i0:i0 + nd] += np.roll(code, g)
+                    x[i0:i0 + nd] += synth_step(p, g)
             gap_at = {}
             for ch, a, ln in gaps:
                 if ch == c:
@@ -51,16 +71,28 @@ def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), seed=0):
                                                         ("epoch", "u1")])
             for j in range(0, n, RATE):           # one poll a second
                 polls.append((c, start + j * 10**4, (rtp0 + j) & 0xFFFFFFFF, j * 1296, 2592,
-                              129_600_000, RATE, start + j * 10**4 - GPS_TO_UTC_NS))
-        h["polls"] = np.array(polls, dtype=[("channel", "u1"), ("host_ns", "i8"),
-                                            ("rtp_timesnap", "i8"), ("input_samples", "i8"),
-                                            ("filter_blocksize", "i8"), ("input_samprate", "i8"),
-                                            ("output_samprate", "i8"), ("gps_time_ns", "i8")])
+                              129_600_000, RATE, start + j * 10**4 - GPS_TO_UTC_NS, 0.0, -2,
+                              255))
         tunes = []
         for k in range(p.frequency_count):
             due = T0 - 10**9 if k < 2 else p.step_start_ns(T0, k - 1) + 10**8
             sent = p.step_start_ns(T0, k) if k in late else due + 10**6
             tunes.append((k % 2, p.frequency_hz(k), k, 0, due, sent))
+            if k not in unconfirmed:
+                j = round((sent + 5_000_000 - start) * RATE / 1e9)
+                polls.append((k % 2, sent + 5_000_000, (rtp0 + j) & 0xFFFFFFFF, j * 1296, 2592,
+                              129_600_000, RATE, sent + 5_000_000 - GPS_TO_UTC_NS,
+                              p.frequency_hz(k), k, 0))
+        end = p.step_start_ns(T0, p.frequency_count)
+        tunes += [(c, p.freq_start_hz - (50_000, 75_000)[c], -1, 0, end + 10**8, end + 10**8 + 10**6)
+                  for c in (0, 1)]
+        polls.sort(key=lambda r: r[1])
+        h["polls"] = np.array(polls, dtype=[("channel", "u1"), ("host_ns", "i8"),
+                                            ("rtp_timesnap", "i8"), ("input_samples", "i8"),
+                                            ("filter_blocksize", "i8"), ("input_samprate", "i8"),
+                                            ("output_samprate", "i8"), ("gps_time_ns", "i8"),
+                                            ("frequency", "f8"), ("step", "i4"),
+                                            ("sounding", "u1")])
         h["tunes"] = np.array(tunes, dtype=[("channel", "u1"), ("freq_hz", "f8"), ("step", "i4"),
                                             ("sounding", "u1"), ("due_ns", "i8"),
                                             ("sent_host_ns", "i8")])

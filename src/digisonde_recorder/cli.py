@@ -18,6 +18,8 @@ def main(argv=None) -> int:
     c.add_argument("--soundings", type=int, default=1)
     c.add_argument("--margin", type=float, default=2.0, help="seconds kept on each side")
     c.add_argument("--out", type=Path, required=True)
+    c.add_argument("--fixed", type=float, nargs=2, metavar=("HZ0", "HZ1"),
+                   help="hold the channels on these frequencies (onset search); no retuning")
     d = sub.add_parser("decode", help="decode a captured sounding offline")
     d.add_argument("capture", type=Path)
     d.add_argument("--sounding", type=int, default=0)
@@ -27,7 +29,7 @@ def main(argv=None) -> int:
     if a.cmd == "capture":
         from digisonde_recorder.capture import run
         out = run(a.status, PROGRAMS[a.program], a.out, soundings=a.soundings,
-                  margin_s=a.margin)
+                  margin_s=a.margin, fixed_hz=tuple(a.fixed) if a.fixed else None)
         print(out)
         return 0
     from digisonde_recorder.offline import decode, summary

@@ -13,8 +13,13 @@ class FakeControl:
         self.freq = {}
         self.t_start = time.time_ns()
 
+    fail_on_ensure = None
+
     def ensure_channel(self, **kw):
-        self.calls.append(("ensure", kw))
+        self.calls.append(("ensure", kw, time.time_ns()))
+        if self.fail_on_ensure is not None and len(
+                [c for c in self.calls if c[0] == "ensure"]) == self.fail_on_ensure:
+            raise TimeoutError("fake ensure failure")
         ssrc = int(kw["frequency_hz"]) // 1000
         self.freq[ssrc] = kw["frequency_hz"]
         return SimpleNamespace(ssrc=ssrc, frequency=kw["frequency_hz"])
@@ -23,8 +28,11 @@ class FakeControl:
         self.calls.append(("tune", ssrc, f))
         self.freq[ssrc] = f
 
-    def set_channel_lifetime(self, ssrc, frames):
-        self.calls.append(("lifetime", ssrc, frames))
+    def set_channel_lifetime(self, ssrc, frames, encoding=None):
+        self.calls.append(("lifetime", ssrc, frames, encoding))
+
+    def remove_channel(self, ssrc):
+        self.calls.append(("remove", ssrc))
 
     def poll_status(self, ssrc, timeout):
         self.calls.append(("poll", ssrc))
@@ -33,15 +41,18 @@ class FakeControl:
         return SimpleNamespace(
             frontend=SimpleNamespace(input_samples=rtp * 1296, input_samprate=129_600_000),
             gps_time=now - 18 * 10**9, rtp_timesnap=rtp & 0xFFFFFFFF, filter_blocksize=2592,
-            output_samprate=self.rate)
+            output_samprate=self.rate, frequency=self.freq[ssrc])
 
 
 class FakeStream:
-    def __init__(self, control, info, cb, batch=2000):
+    def __init__(self, control, info, cb, batch=2000, silent=False):
+        self.silent = silent
         self.control, self.info, self.cb, self.batch = control, info, cb, batch
         self.stop_ev = threading.Event()
 
     def start(self):
+        if self.silent:
+            return
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):

@@ -47,7 +47,7 @@ def test_next_start_leaves_time_to_open():
 
 def test_estimate_bytes_for_one_sounding():
     sweep = P.frequency_count * P.dwell_s
-    assert estimate_bytes(P, 1, 2.0) == round(2 * 8 * 100_000 * (sweep + 4.0)) + 10**6
+    assert estimate_bytes(P, 1, 2.0) == round(2 * 8 * 100_000 * (sweep + 4.0 + 5.0)) + 10**6
 
 
 def test_lead_must_be_shorter_than_a_dwell():
@@ -56,3 +56,22 @@ def test_lead_must_be_shorter_than_a_dwell():
                     freq_stop_hz=2.1e6, freq_step_hz=25e3, n_ipp=4, ipp_us=10000)
     with pytest.raises(ValueError):
         tune_plan(short, T0, lead_s=0.04)
+
+
+def test_default_lead_centres_the_onset_tolerance():
+    plan = tune_plan(P, T0)
+    t5 = next(t for t in plan if t.step == 5)
+    assert t5.at_ns == P.step_start_ns(T0, 4) + round((P.dwell_s - 0.03) / 2 * 1e9)
+
+
+def test_estimate_covers_open_wait_and_the_gaps_between_soundings():
+    sweep = P.frequency_count * P.dwell_s
+    span = 5.0 + 2 * 2.0 + 2 * 450 + sweep
+    assert estimate_bytes(P, 3, 2.0) == round(2 * 8 * 100_000 * span) + 10**6
+
+
+def test_parking_waits_one_lead_after_the_sweep():
+    plan = tune_plan(P, T0)
+    lead = round((P.dwell_s - 0.03) / 2 * 1e9)
+    assert all(t.at_ns == P.step_start_ns(T0, P.frequency_count) + lead
+               for t in plan if t.step == -1)

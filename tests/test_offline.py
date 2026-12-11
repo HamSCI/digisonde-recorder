@@ -44,3 +44,24 @@ def test_png_is_written(capture, tmp_path):
     from digisonde_recorder.plot import ionogram_png
     out = ionogram_png(decode(capture(echoes={1: 300})), tmp_path / "i.png")
     assert out.stat().st_size > 1000
+
+
+def test_unconfirmed_retune_marks_step_missing(capture):
+    ion = decode(capture(echoes={1: 300}, unconfirmed={1}))
+    assert ion.missing == {1: "unconfirmed retune"}
+
+
+def test_window_past_the_channels_next_retune_is_refused(capture):
+    path = capture(echoes={1: 300})
+    # the fixture's lead is 0.1 s on a 0.16 s dwell: channel k%2 leaves f_k at
+    # start(k+1) + 0.1 s, so a window shifted 0.15 s runs past it
+    reasons = {k: r for k, _, r in cut_steps(path, onset_s=0.15)}
+    assert reasons[0] == "retuned during step" and reasons[3] == "retuned during step"
+    assert {k for k, iq, _ in cut_steps(path, onset_s=0.05) if iq is not None} == {0, 1, 2, 3}
+
+
+def test_multiplexed_capture_decodes(tmp_path):
+    from conftest import MUX, make_capture
+    ion = decode(make_capture(tmp_path / "m.h5", p=MUX, echoes={1: 250, 2: 610}))
+    assert ion.missing == {} and ion.snr.shape == (2, 4, 1000)
+    assert int(np.nanargmax(ion.snr[0, 1])) == 250 and int(np.nanargmax(ion.snr[0, 2])) == 610

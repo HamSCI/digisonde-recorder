@@ -5,14 +5,18 @@ on channel k % 2.  The cut places that instant on the channel's RTP timeline
 through the status poll nearest in time (radiod's GPS/RTP pair: the same
 arithmetic as chirp_recorder.core.timing._radiod_utc_ns), then takes one dwell
 of samples.  A step is refused, never decoded from the wrong samples, when its
-retune went out less than settle_s before it began, when a lost packet, an RTP
-jump or a new stream epoch falls inside it, or when no poll can place it.
+retune went out less than settle_s before it began, when no status poll
+confirms the channel reached the step's frequency before the step began, when
+the channel's next retune went out before the step's window ended, when a lost
+packet, an RTP jump or a new stream epoch falls inside it, or when no poll can
+place it.
 
 Plan A labels with radiod's own pair; the T6 tie arrives with the client.
 """
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -85,18 +89,23 @@ def _load(h: h5py.File) -> Program:
     return Program(**json.loads(h.attrs["program"]))
 
 
-def cut_steps(path: Path, sounding: int = 0,
-              settle_s: float = 0.03) -> Iterator[tuple[int, Optional[np.ndarray], str]]:
-    """(k, iq at 100 kS/s for one dwell, "") per step, or (k, None, reason)."""
+def cut_steps(path: Path, sounding: int = 0, settle_s: float = 0.03,
+              onset_s: Optional[float] = None
+              ) -> Iterator[tuple[int, Optional[np.ndarray], str]]:
+    """(k, iq at 100 kS/s for one dwell, "") per step, or (k, None, reason).
+    onset_s overrides the program's onset (to test other onsets on one capture)."""
     with h5py.File(path, "r") as h:
         p = _load(h)
+        if onset_s is not None:
+            p = replace(p, onset_s=onset_s)
         rate = int(h.attrs["rate"])
         if rate != SAMPLE_RATE:
             raise ValueError(f"capture rate {rate}; the decoder needs {SAMPLE_RATE}")
         t0 = int(h.attrs["t0_ns"][sounding])
         lines = [_ChannelTimeline(h, 0), _ChannelTimeline(h, 1)]
-        tunes = h["tunes"][:]
-        tunes = tunes[tunes["sounding"] == sounding]
+        alltunes = h["tunes"][:]
+        tunes = alltunes[alltunes["sounding"] == sounding]
+        polls = h["polls"][:]
         count = p.n_ipp * round(p.ipp_us * 1e-6 * rate)
         settle = round(settle_s * 1e9)
         for k in range(p.frequency_count):
@@ -105,8 +114,20 @@ def cut_steps(path: Path, sounding: int = 0,
             if len(row) == 0:
                 yield k, None, "not tuned"
                 continue
-            if int(row["sent_host_ns"][0]) > start - settle:
+            sent = int(row["sent_host_ns"][0])
+            if sent > start - settle:
                 yield k, None, "late retune"
+                continue
+            c = k % 2
+            ok = polls[(polls["channel"] == c) & (polls["step"] == k)
+                       & (polls["sounding"] == sounding) & (polls["host_ns"] <= start)]
+            if not np.any(np.abs(ok["frequency"] - p.frequency_hz(k)) < 1.0):
+                yield k, None, "unconfirmed retune"
+                continue
+            later = alltunes[(alltunes["channel"] == c) & (alltunes["sent_host_ns"] > sent)]
+            end = start + round(count * 1e9 / rate)
+            if len(later) and int(later["sent_host_ns"].min()) < end:
+                yield k, None, "retuned during step"
                 continue
             iq, reason = lines[k % 2].cut(start, count, rate)
             yield k, iq, reason
