@@ -1,0 +1,7 @@
+__pycache__/
+*.egg-info/
+.venv/
+.superpowers/
+captures/
+*.h5
+*.png

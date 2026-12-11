@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "digisonde-recorder"
+version = "0.1.0"
+description = "Records Digisonde oblique ionograms through radiod for sigmond stations"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "hamsci-dsp>=0.15.0",
+    "ka9q-python>=3.29.0",
+    "h5py>=3.9",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+plot = ["matplotlib>=3.7"]
+test = ["pytest>=7"]
+
+[project.scripts]
+digisonde-recorder = "digisonde_recorder.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/digisonde_recorder"]
+
+[tool.uv.sources]
+hamsci-dsp = { path = "../hamsci-dsp", editable = true }
+ka9q-python = { path = "../ka9q-python", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
