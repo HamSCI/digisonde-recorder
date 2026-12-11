@@ -77,3 +77,14 @@ def test_a_confirmation_that_lands_after_the_step_began_still_counts(capture):
 def test_a_confirmation_after_the_channels_next_retune_does_not_count(capture):
     ion = decode(capture(echoes={2: 300}, confirm_ns=400_000_000))
     assert set(ion.missing.values()) == {"unconfirmed retune"}
+
+
+def test_labels_survive_late_gps_stamps_on_the_polls(capture):
+    # B4: the pair runs a median 4.5 ms, up to 47 ms, late; the least-late fit holds
+    ion = decode(capture(echoes={0: 300, 1: 300, 2: 300, 3: 300}, poll_late_ms=20.0))
+    assert [int(np.nanargmax(ion.snr[0, k])) for k in range(4)] == [300, 300, 300, 300]
+
+
+def test_decode_takes_an_onset_override(capture):
+    ion = decode(capture(echoes={1: 300}), onset_s=0.01)
+    assert ion.program.onset_s == 0.01

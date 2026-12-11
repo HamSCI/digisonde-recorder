@@ -37,13 +37,20 @@ def synth_step(p, gate):
     return x
 
 
+def late_ns(rng, ms):
+    """A status pair's lateness: a third arrive on time, the rest up to ms late."""
+    return 0 if rng.random() < 1 / 3 else int(rng.uniform(0, ms) * 1e6)
+
+
 def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), unconfirmed=(), seed=0,
-                 confirm_ns=5_000_000):
+                 confirm_ns=5_000_000, poll_late_ms=0.0):
     """A capture file as capture.run writes it.  Each channel streams from
     T0 - 1 s for the sweep plus 2 s; sample i carries RTP rtp0 + i.  echoes:
     {step: gate}; gaps: [(channel, start_index, length)] zero-filled and
     reported; late: steps whose retune went out at the step's start;
-    unconfirmed: steps no poll confirms."""
+    unconfirmed: steps no poll confirms; poll_late_ms: each poll's GPS time
+    stamped up to this much late (radiod's pair is not atomic)."""
+    late_rng = np.random.default_rng(seed + 99)
     echoes = echoes or {}
     rng = np.random.default_rng(seed)
     start = T0 - 10**9
@@ -72,7 +79,8 @@ def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), unconfirm
                                                         ("epoch", "u1")])
             for j in range(0, n, RATE):           # one poll a second
                 polls.append((c, start + j * 10**4, (rtp0 + j) & 0xFFFFFFFF, j * 1296, 2592,
-                              129_600_000, RATE, start + j * 10**4 - GPS_TO_UTC_NS, 0.0, -2,
+                              129_600_000, RATE, start + j * 10**4 - GPS_TO_UTC_NS
+                              + late_ns(late_rng, poll_late_ms), 0.0, -2,
                               255))
         tunes = []
         for k in range(p.frequency_count):
@@ -82,7 +90,8 @@ def make_capture(path, p=SMALL, echoes=None, rtp0=0, gaps=(), late=(), unconfirm
             if k not in unconfirmed:
                 j = round((sent + confirm_ns - start) * RATE / 1e9)
                 polls.append((k % 2, sent + confirm_ns, (rtp0 + j) & 0xFFFFFFFF, j * 1296, 2592,
-                              129_600_000, RATE, sent + confirm_ns - GPS_TO_UTC_NS,
+                              129_600_000, RATE, sent + confirm_ns - GPS_TO_UTC_NS
+                              + late_ns(late_rng, poll_late_ms),
                               p.frequency_hz(k), k, 0))
         end = p.step_start_ns(T0, p.frequency_count)
         tunes += [(c, p.freq_start_hz - (50_000, 75_000)[c], -1, 0, end + 10**8, end + 10**8 + 10**6)

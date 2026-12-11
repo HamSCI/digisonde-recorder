@@ -24,6 +24,7 @@ def main(argv=None) -> int:
     d.add_argument("capture", type=Path)
     d.add_argument("--sounding", type=int, default=0)
     d.add_argument("--png", type=Path)
+    d.add_argument("--onset", type=float, help="override the program's onset (s)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if a.cmd == "capture":
@@ -33,7 +34,7 @@ def main(argv=None) -> int:
         print(out)
         return 0
     from digisonde_recorder.offline import decode, summary
-    ion = decode(a.capture, a.sounding)
+    ion = decode(a.capture, a.sounding, onset_s=a.onset)
     print(summary(ion))
     if a.png:
         from digisonde_recorder.plot import ionogram_png

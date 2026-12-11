@@ -2,9 +2,9 @@
 
 Each step k of sounding t0 starts at UTC program.step_start_ns(t0, k) and plays
 on channel k % 2.  The cut places that instant on the channel's RTP timeline
-through the status poll nearest in time (radiod's GPS/RTP pair: the same
-arithmetic as chirp_recorder.core.timing._radiod_utc_ns), then takes one dwell
-of samples.  A step is refused, never decoded from the wrong samples, when its
+through the least-late of all the channel's status pairs (radiod's GPS/RTP
+pair, converted as chirp_recorder.core.timing._radiod_utc_ns does), then takes
+one dwell of samples.  A step is refused, never decoded from the wrong samples, when its
 retune went out less than settle_s before it began, when no status poll
 confirms the channel reached the step's frequency before its next retune, when
 the channel's next retune went out before the step's window ended, when a lost
@@ -62,15 +62,27 @@ class _ChannelTimeline:
         polls = h["polls"][:]
         self.polls = polls[polls["channel"] == c]
 
+    def least_late_ns(self, rate: int) -> int:
+        """UTC ns at unwrapped RTP 0, from the least-late status pair.
+
+        radiod stamps a status's GPS time after it takes RTP_TIMESNAP, never
+        before, by a varying amount (B4, 12-11: median 4.5 ms, up to 47 ms), so
+        one pair can mislabel a step by milliseconds.  As CounterMap does, the
+        earliest UTC-per-RTP across the run's polls is taken as the truth; the
+        channel's rate is locked to the GPSDO, so one constant holds a run."""
+        if getattr(self, "_ll", None) is None:
+            u = np.array([self.unwrap(int(r)) for r in self.polls["rtp_timesnap"]], np.int64)
+            utc = self.polls["gps_time_ns"].astype(np.int64) + GPS_TO_UTC_NS
+            self._ll = int(np.min(utc - np.round(u * 1e9 / rate).astype(np.int64)))
+        return self._ll
+
     def unwrap(self, rtp: int) -> int:
         return int(self.u[0]) + _s32(rtp - self.rtp0)
 
     def cut(self, start_ns: int, count: int, rate: int) -> tuple[Optional[np.ndarray], str]:
         if len(self.polls) == 0 or len(self.u) == 0:
             return None, "no map"
-        q = self.polls[np.argmin(np.abs(self.polls["host_ns"] - start_ns))]
-        utc_snap = int(q["gps_time_ns"]) + GPS_TO_UTC_NS
-        target = self.unwrap(int(q["rtp_timesnap"])) + round((start_ns - utc_snap) * rate / 1e9)
+        target = round((start_ns - self.least_late_ns(rate)) * rate / 1e9)
         last = target + count - 1
         i = int(np.searchsorted(self.u, target, side="right")) - 1
         j = int(np.searchsorted(self.u, last, side="right")) - 1
@@ -139,11 +151,13 @@ def cut_steps(path: Path, sounding: int = 0, settle_s: float = 0.03,
             yield k, iq, reason
 
 
-def decode(path: Path, sounding: int = 0) -> Ionogram:
+def decode(path: Path, sounding: int = 0, onset_s: Optional[float] = None) -> Ionogram:
     with h5py.File(path, "r") as h:
         p = _load(h)
         t0 = int(h.attrs["t0_ns"][sounding])
-    return assemble(p, t0, cut_steps(path, sounding))
+    if onset_s is not None:
+        p = replace(p, onset_s=onset_s)
+    return assemble(p, t0, cut_steps(path, sounding, onset_s=onset_s))
 
 
 def summary(ion: Ionogram, top: int = 8) -> str:
