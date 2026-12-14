@@ -28,3 +28,9 @@ def test_listen_900_fills_most_of_each_quarter_hour():
     p = PROGRAMS["listen-900"]
     span = p.frequency_count * p.dwell_s
     assert 860 <= span <= p.interval_s
+
+
+def test_eglin_13383_carries_the_code_its_sweep_measured():
+    p = PROGRAMS["13383-provisional"]
+    assert (p.mode, p.multiplex_block_pulses, p.multiplex_phase_pulses) == (1, 4, 5)
+    assert not p.polarization_interleaved
